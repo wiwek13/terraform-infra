@@ -1,0 +1,131 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  TF_VERSION: "1.4.0"
+
+jobs:
+  detect:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed directories
+        id: detect
+        run: |
+          set -e
+          
+          # Get changed files
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_SHA="${{ github.event.before }}"
+          fi
+          
+          CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "${{ github.sha }}" || echo "")
+          
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+          
+          # Initialize apps array
+          APPS=()
+          
+          # Check for global changes (triggers all apps)
+          if echo "$CHANGED_FILES" | grep -qE "^global/"; then
+            echo "Global changes detected - running all apps"
+            APPS=("payment-api" "user-api")
+          else
+            # Check individual apps
+            if echo "$CHANGED_FILES" | grep -qE "^apps/payment-api/"; then
+              APPS+=("payment-api")
+            fi
+            if echo "$CHANGED_FILES" | grep -qE "^apps/user-api/"; then
+              APPS+=("user-api")
+            fi
+          fi
+          
+          # Check for doc-only changes
+          DOC_ONLY=true
+          while IFS= read -r file; do
+            if [[ -n "$file" && ! "$file" =~ ^(CHANGELOG\.md|README\.md|.*\.md)$ ]]; then
+              DOC_ONLY=false
+              break
+            fi
+          done <<< "$CHANGED_FILES"
+          
+          if [ "$DOC_ONLY" = true ] && [ -n "$CHANGED_FILES" ]; then
+            echo "Documentation-only changes - skipping Terraform"
+            APPS=()
+          fi
+          
+          # Build matrix JSON
+          if [ ${#APPS[@]} -eq 0 ]; then
+            MATRIX="[]"
+            HAS_CHANGES="false"
+          else
+            MATRIX=$(printf '%s\n' "${APPS[@]}" | jq -R . | jq -s -c .)
+            HAS_CHANGES="true"
+          fi
+          
+          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+          echo "has_changes=$HAS_CHANGES" >> $GITHUB_OUTPUT
+          echo "Matrix: $MATRIX"
+
+  plan:
+    name: Plan - ${{ matrix.app }}
+    needs: detect
+    if: needs.detect.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.detect.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan -no-color -out=tfplan 2>&1 | tee plan_output.txt
+          echo "## Terraform Plan: ${{ matrix.app }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat plan_output.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.app }}
+          path: apps/${{ matrix.app }}/tfplan
+
+  skip-notification:
+    name: No Changes
+    needs: detect
+    if: needs.detect.outputs.has_changes == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "## No Terraform Changes Required" >> $GITHUB_STEP_SUMMARY
+          echo "No infrastructure directories were modified." >> $GITHUB_STEP_SUMMARY
